@@ -36,6 +36,15 @@ def _user_display_name(user):
     return "Редакция ИМЦРО"
 
 
+class EmailSendThrottle(Base):
+    """Когда последний раз отправляли письмо на адрес (для ограничения «не чаще раза в N секунд»)."""
+    __tablename__ = "email_send_throttle"
+
+    email = Column(String(320), primary_key=True)
+    purpose = Column(String(32), primary_key=True)  # verify | reset
+    last_sent_at = Column(DateTime(timezone=True), nullable=False)
+
+
 class UserRole(Base):
     __tablename__ = "user_role"
     id = Column(Integer, primary_key=True, index=True)
@@ -56,6 +65,8 @@ class User(Base):
     is_active = Column(Boolean, default=True, nullable=False)
     email_verified = Column(Boolean, default=False, nullable=False)
     verification_email_sent_at = Column(DateTime(timezone=True), nullable=True)
+    # Растёт при каждой смене/сбросе пароля; старые ссылки сброса и токены с другим номером не действуют
+    token_version = Column(Integer, nullable=False, default=0, server_default=text("0"))
     role_id = Column(Integer, ForeignKey("user_role.id"), nullable=True)
     allowed_methodika_subjects = Column(JSON, nullable=False, default=list)
     created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())

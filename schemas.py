@@ -7,12 +7,27 @@ from urllib.parse import urlparse
 
 
 # ====================== Аутентификация ======================
+# Требования к паролю — одни и те же для регистрации, сброса и смены пароля
+PASSWORD_MIN_LENGTH = 8
+
+
+def _check_password_rules(value: str) -> str:
+    if len(value or "") < PASSWORD_MIN_LENGTH:
+        raise ValueError(f"Пароль должен быть не короче {PASSWORD_MIN_LENGTH} символов")
+    return value
+
+
 class UserCreate(BaseModel):
     email: EmailStr
     last_name: Optional[str] = Field(None, max_length=100)
     first_name: Optional[str] = Field(None, max_length=100)
     middle_name: Optional[str] = Field(None, max_length=100)
     password: str
+
+    @field_validator("password")
+    @classmethod
+    def _password_rules(cls, value: str) -> str:
+        return _check_password_rules(value)
 
 
 class UserProfileUpdate(BaseModel):
@@ -235,6 +250,30 @@ class EmailVerifyRequest(BaseModel):
 
 class ResendVerificationRequest(BaseModel):
     email: EmailStr
+
+
+class ForgotPasswordRequest(BaseModel):
+    email: EmailStr
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: str = Field(..., min_length=1)
+    new_password: str
+
+    @field_validator("new_password")
+    @classmethod
+    def _password_rules(cls, value: str) -> str:
+        return _check_password_rules(value)
+
+
+class ResetPasswordRequest(BaseModel):
+    token: str = Field(..., min_length=1)
+    new_password: str
+
+    @field_validator("new_password")
+    @classmethod
+    def _password_rules(cls, value: str) -> str:
+        return _check_password_rules(value)
 
 
 class TokenData(BaseModel):

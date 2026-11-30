@@ -3,7 +3,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import OAuth2PasswordRequestForm
-from sqlalchemy import func, or_, text
+from sqlalchemy import func, text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -13,6 +13,7 @@ from difflib import SequenceMatcher
 import asyncio
 import contextlib
 import logging
+import math
 import os
 import re
 from typing import Any
@@ -24,7 +25,7 @@ from assistant_settings import (
     load_assistant_settings,
     register_settings_listener,
 )
-from models import Article, Practice, User, UserRole
+from models import Article, EmailSendThrottle, Practice, User, UserRole
 from permissions import user_permissions
 from rate_limit import RateLimitMiddleware
 from auth import (
@@ -32,11 +33,12 @@ from auth import (
     get_current_user, get_user_from_refresh_token,
     ACCESS_TOKEN_EXPIRE_MINUTES, REFRESH_TOKEN_EXPIRE_DAYS,
     create_email_verification_token, decode_email_verification_token,
+    create_password_reset_token, decode_password_reset_token,
 )
-from email_service import send_verification_email
+from email_service import send_password_reset_email, send_verification_email
 from schemas import (
-    EmailVerifyRequest, RefreshTokenRequest, ResendVerificationRequest,
-    UserCreate, UserProfileUpdate, UserResponse, Token,
+    ChangePasswordRequest, EmailVerifyRequest, ForgotPasswordRequest, RefreshTokenRequest, ResendVerificationRequest,
+    ResetPasswordRequest, UserCreate, UserProfileUpdate, UserResponse, Token,
 )
 from api import tpmpk_router
 from dom_uchitelya import router as dom_uchitelya_router
@@ -723,12 +725,13 @@ def _user_response(db: Session, user: User) -> UserResponse:
 def _token_response(db: Session, user: User) -> Token:
     role_name = _user_role_name(db, user)
     return Token(
+        # ver: после смены пароля token_version растёт, и эти токены перестанут действовать
         access_token=create_access_token(
-            data={"sub": user.email, "role": role_name},
+            data={"sub": user.email, "role": role_name, "ver": int(user.token_version or 0)},
             expires_delta=timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES),
         ),
         refresh_token=create_refresh_token(
-            data={"sub": user.email},
+            data={"sub": user.email, "ver": int(user.token_version or 0)},
             expires_delta=timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS),
         ),
         role=role_name,
@@ -772,31 +775,88 @@ def _find_user_by_email(db: Session, email: str) -> User | None:
     return db.query(User).filter(func.lower(User.email) == _normalize_email(email)).first()
 
 
-def _claim_verification_email_slot(db: Session, user: User) -> bool:
+# Назначения писем для таблицы email_send_throttle
+EMAIL_PURPOSE_VERIFY = "verify"
+EMAIL_PURPOSE_RESET = "reset"
+
+
+def _as_utc(value: datetime) -> datetime:
+    # SQLite (в тестах) возвращает время без часового пояса — считаем его UTC
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
+def _email_slot_wait(db: Session, email: str, purpose: str) -> int:
+    """Сколько секунд осталось до момента, когда на адрес снова можно отправить письмо (0 — уже можно)."""
+    row = db.get(EmailSendThrottle, (_normalize_email(email), purpose))
+    if row is None:
+        return 0
+    elapsed = (datetime.now(timezone.utc) - _as_utc(row.last_sent_at)).total_seconds()
+    return max(0, math.ceil(EMAIL_RESEND_COOLDOWN_SECONDS - elapsed))
+
+
+def _claim_email_slot(db: Session, email: str, purpose: str) -> int:
     """
-    Атомарно «занимает» право отправить письмо: одним SQL-запросом
-        UPDATE users SET verification_email_sent_at = now
-        WHERE id = ... AND email_verified = false
-          AND (verification_email_sent_at IS NULL OR verification_email_sent_at <= now - 60 сек)
-    База выполняет такой UPDATE для строки по очереди, поэтому из нескольких
-    одновременных запросов строку обновит только один — только он и отправит письмо.
+    Атомарно «занимает» право отправить письмо на адрес. Возвращает 0, если право получено,
+    иначе — сколько секунд ещё ждать.
+
+    Работает по адресу, а не по пользователю: для незарегистрированного адреса слот
+    занимается точно так же, поэтому ответы сервера не выдают, есть ли такой пользователь.
+
+    1) UPDATE ... SET last_sent_at = now WHERE email = ... AND last_sent_at <= now - 60 сек
+       — из нескольких одновременных запросов строку обновит только один;
+    2) если строки ещё нет — INSERT; при гонке второй INSERT упадёт на PRIMARY KEY.
     """
+    email = _normalize_email(email)
     now = datetime.now(timezone.utc)
     cutoff = now - timedelta(seconds=EMAIL_RESEND_COOLDOWN_SECONDS)
     updated = (
-        db.query(User)
+        db.query(EmailSendThrottle)
         .filter(
-            User.id == user.id,
-            User.email_verified.is_(False),
-            or_(
-                User.verification_email_sent_at.is_(None),
-                User.verification_email_sent_at <= cutoff,
-            ),
+            EmailSendThrottle.email == email,
+            EmailSendThrottle.purpose == purpose,
+            EmailSendThrottle.last_sent_at <= cutoff,
         )
-        .update({User.verification_email_sent_at: now}, synchronize_session=False)
+        .update({EmailSendThrottle.last_sent_at: now}, synchronize_session=False)
     )
+    if updated == 1:
+        db.commit()
+        return 0
+    db.rollback()
+
+    db.add(EmailSendThrottle(email=email, purpose=purpose, last_sent_at=now))
+    try:
+        db.commit()
+    except IntegrityError:
+        # Строка уже есть, и интервал ещё не прошёл
+        db.rollback()
+        return max(1, _email_slot_wait(db, email, purpose))
+    _forget_old_email_slots(db, now)
+    return 0
+
+
+def _mark_email_sent(db: Session, email: str, purpose: str) -> None:
+    """Запоминает, что письмо отправлено прямо сейчас (без проверки интервала) — для регистрации."""
+    email = _normalize_email(email)
+    now = datetime.now(timezone.utc)
+    updated = (
+        db.query(EmailSendThrottle)
+        .filter(EmailSendThrottle.email == email, EmailSendThrottle.purpose == purpose)
+        .update({EmailSendThrottle.last_sent_at: now}, synchronize_session=False)
+    )
+    if updated == 0:
+        db.add(EmailSendThrottle(email=email, purpose=purpose, last_sent_at=now))
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()  # параллельный запрос уже записал время — этого достаточно
+
+
+def _forget_old_email_slots(db: Session, now: datetime) -> None:
+    # Строки старше суток больше ни на что не влияют — чистим, чтобы таблица не росла
+    db.query(EmailSendThrottle).filter(
+        EmailSendThrottle.last_sent_at < now - timedelta(days=1)
+    ).delete(synchronize_session=False)
     db.commit()
-    return updated == 1
 
 
 def _schedule_verification_email(
@@ -828,7 +888,6 @@ def register(
         middle_name=user_data.middle_name,
         password_hash=hash_password(user_data.password),
         email_verified=not EMAIL_VERIFICATION_REQUIRED,
-        verification_email_sent_at=datetime.now(timezone.utc) if EMAIL_VERIFICATION_REQUIRED else None,
     )
     db.add(user)
     try:
@@ -840,6 +899,8 @@ def register(
         raise HTTPException(status_code=400, detail="Email уже зарегистрирован")
     db.refresh(user)
     if EMAIL_VERIFICATION_REQUIRED:
+        # письмо уходит сейчас — следующее можно будет запросить не раньше чем через 60 с
+        _mark_email_sent(db, email, EMAIL_PURPOSE_VERIFY)
         _schedule_verification_email(user, background_tasks)
     return _user_response(db, user)
 
@@ -862,16 +923,91 @@ def resend_verification(
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
 ):
+    wait = _claim_email_slot(db, payload.email, EMAIL_PURPOSE_VERIFY)
+    # Ответы зависят только от того, как давно запрашивали письмо на этот адрес,
+    # и одинаковы для зарегистрированных и незарегистрированных адресов.
+    if wait > 0:
+        return {
+            "message": f"Письмо недавно уже запрашивали. Повторить запрос можно через {wait} с.",
+            "retry_after_seconds": wait,
+            "throttled": True,
+        }
     user = _find_user_by_email(db, payload.email)
-    if user is not None and _claim_verification_email_slot(db, user):
+    if user is not None and not user.email_verified:
         _schedule_verification_email(user, background_tasks)
-    # Ответ одинаковый в любом случае (нет такого email, уже подтверждён, не прошло 60 секунд),
-    # чтобы по нему нельзя было узнать, зарегистрирован ли адрес.
-    # retry_after_seconds — подсказка фронтенду, на сколько заблокировать кнопку.
     return {
-        "message": "Если адрес зарегистрирован и не подтверждён, мы отправили письмо повторно.",
+        "message": "Если адрес зарегистрирован и ещё не подтверждён, мы отправили письмо повторно.",
         "retry_after_seconds": EMAIL_RESEND_COOLDOWN_SECONDS,
+        "throttled": False,
     }
+
+
+# ── Восстановление пароля ─────────────────────────────────────────────────────
+
+@app.post("/auth/forgot-password")
+def forgot_password(
+    payload: ForgotPasswordRequest,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+):
+    wait = _claim_email_slot(db, payload.email, EMAIL_PURPOSE_RESET)
+    # Как и в /auth/resend-verification: ответ одинаковый для любых адресов,
+    # отличается только тем, как давно на этот адрес запрашивали письмо
+    if wait > 0:
+        return {
+            "message": f"Письмо недавно уже запрашивали. Повторить запрос можно через {wait} с.",
+            "retry_after_seconds": wait,
+            "throttled": True,
+        }
+    user = _find_user_by_email(db, payload.email)
+    if user is not None and user.is_active:
+        token = create_password_reset_token(user.email, user.token_version or 0)
+        background_tasks.add_task(send_password_reset_email, user.email, token)
+    return {
+        "message": "Если адрес зарегистрирован, мы отправили на него письмо со ссылкой для смены пароля. Ссылка действует 1 час.",
+        "retry_after_seconds": EMAIL_RESEND_COOLDOWN_SECONDS,
+        "throttled": False,
+    }
+
+
+def _set_new_password(db: Session, user: User, new_password: str, expected_version: int) -> bool:
+    """
+    Меняет пароль и увеличивает token_version одним UPDATE с условием
+    «token_version всё ещё равен expected_version». Если два запроса пришли
+    с одной ссылкой одновременно, условие выполнится только для первого.
+    """
+    values = {
+        User.password_hash: hash_password(new_password),
+        User.token_version: User.token_version + 1,
+    }
+    updated = (
+        db.query(User)
+        .filter(User.id == user.id, User.token_version == expected_version)
+        .update(values, synchronize_session=False)
+    )
+    db.commit()
+    return updated == 1
+
+
+@app.post("/auth/reset-password")
+def reset_password(payload: ResetPasswordRequest, db: Session = Depends(get_db)):
+    email, version = decode_password_reset_token(payload.token)
+    invalid = HTTPException(
+        status_code=400,
+        detail="Ссылка для сброса пароля недействительна или устарела. Запросите новую.",
+    )
+    user = _find_user_by_email(db, email)
+    if user is None or not user.is_active or (user.token_version or 0) != version:
+        raise invalid
+    # 422, а не 400: ссылка в порядке (и не расходуется), просто нужен другой пароль
+    if verify_password(payload.new_password, user.password_hash):
+        raise HTTPException(status_code=422, detail="Новый пароль не должен совпадать с текущим.")
+    if not _set_new_password(db, user, payload.new_password, version):
+        raise invalid
+    # Пользователь перешёл по ссылке из письма — значит, доступ к ящику у него есть
+    db.query(User).filter(User.id == user.id).update({User.email_verified: True}, synchronize_session=False)
+    db.commit()
+    return {"message": "Пароль изменён. Теперь можно войти с новым паролем."}
 
 
 @app.post("/auth/login", response_model=Token)
@@ -887,9 +1023,15 @@ def login(
             headers={"WWW-Authenticate": "Bearer"},
         )
     if EMAIL_VERIFICATION_REQUIRED and not getattr(user, "email_verified", True):
+        # Пароль уже проверен, поэтому точное время до повторной отправки
+        # можно сообщить, ничего не раскрывая постороннему
         raise HTTPException(
             status_code=403,
-            detail="Почта не подтверждена. Перейдите по ссылке из письма, которое мы отправили при регистрации.",
+            detail={
+                "message": "Почта не подтверждена. Перейдите по ссылке из письма, которое мы отправили при регистрации.",
+                "code": "email_not_verified",
+                "retry_after_seconds": _email_slot_wait(db, user.email, EMAIL_PURPOSE_VERIFY),
+            },
         )
     return _token_response(db, user)
 
@@ -901,6 +1043,26 @@ def refresh_auth_token(
 ):
     user = get_user_from_refresh_token(payload.refresh_token, db)
     return _token_response(db, user)
+
+
+@app.post("/auth/change-password", response_model=Token)
+def change_password(
+    payload: ChangePasswordRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    # 400, а не 401: на 401 фронтенд решит, что истекла сессия, и разлогинит пользователя
+    if not _password_matches_or_upgrade(db, current_user, payload.current_password):
+        raise HTTPException(status_code=400, detail="Текущий пароль указан неверно.")
+    if verify_password(payload.new_password, current_user.password_hash):
+        raise HTTPException(status_code=422, detail="Новый пароль не должен совпадать с текущим.")
+    if not _set_new_password(db, current_user, payload.new_password, current_user.token_version or 0):
+        # Пароль успели сменить параллельным запросом (например, с другого устройства)
+        raise HTTPException(status_code=409, detail="Пароль только что был изменён. Войдите заново.")
+    db.refresh(current_user)
+    # Старые токены (в том числе на других устройствах) больше не действуют,
+    # а этому устройству выдаём новые, чтобы пользователь остался в системе
+    return _token_response(db, current_user)
 
 
 @app.get("/auth/me", response_model=UserResponse)

@@ -1,9 +1,11 @@
+from datetime import datetime, timedelta, timezone
+
 from fastapi.testclient import TestClient
 
 import main
 from database import Base, SessionLocal, engine
 from email_service import build_verification_link
-from models import User
+from models import EmailSendThrottle, User
 
 
 def _client(monkeypatch):
@@ -126,17 +128,108 @@ def test_email_is_case_insensitive(monkeypatch):
 def test_resend_slot_is_claimed_only_once(monkeypatch):
     email = "slot@example.com"
     _cleanup(email)
+    _cleanup_throttle(email)
+    _client(monkeypatch)
+    monkeypatch.setattr(main, "EMAIL_RESEND_COOLDOWN_SECONDS", 60)
+    db = SessionLocal()
+    try:
+        # первый запрос занимает слот, второй (пришедший сразу за ним) — уже нет
+        assert main._claim_email_slot(db, email, main.EMAIL_PURPOSE_VERIFY) == 0
+        assert main._claim_email_slot(db, email, main.EMAIL_PURPOSE_VERIFY) > 0
+    finally:
+        db.close()
+    _cleanup_throttle(email)
+
+
+# ── Задача 1: интервал повторной отправки считается по адресу ────────────────
+
+def _cleanup_throttle(email):
+    db = SessionLocal()
+    try:
+        db.query(EmailSendThrottle).filter(EmailSendThrottle.email == email).delete()
+        db.commit()
+    finally:
+        db.close()
+
+
+def _shift_last_sent(email, seconds_ago):
+    """Делает вид, что последнее письмо ушло seconds_ago секунд назад."""
+    db = SessionLocal()
+    try:
+        row = db.get(EmailSendThrottle, (email, main.EMAIL_PURPOSE_VERIFY))
+        row.last_sent_at = datetime.now(timezone.utc) - timedelta(seconds=seconds_ago)
+        db.commit()
+    finally:
+        db.close()
+
+
+def test_login_403_tells_when_resend_is_possible(monkeypatch):
+    email = "login403@example.com"
+    _cleanup(email)
+    _cleanup_throttle(email)
     client, _ = _client(monkeypatch)
     monkeypatch.setattr(main, "EMAIL_RESEND_COOLDOWN_SECONDS", 60)
     client.post("/auth/register", json={"email": email, "password": "secret123"})
-    db = SessionLocal()
-    try:
-        user = db.query(User).filter(User.email == email).first()
-        user.verification_email_sent_at = None
-        db.commit()
-        # первый запрос занимает слот, второй (пришедший сразу за ним) — уже нет
-        assert main._claim_verification_email_slot(db, user) is True
-        assert main._claim_verification_email_slot(db, user) is False
-    finally:
-        db.close()
+
+    login = client.post("/auth/login", data={"username": email, "password": "secret123"})
+    assert login.status_code == 403
+    detail = login.json()["detail"]
+    assert detail["code"] == "email_not_verified"
+    assert "не подтверждена" in detail["message"]
+    assert 55 <= detail["retry_after_seconds"] <= 60
+
+    # когда интервал прошёл — 0, кнопку можно нажимать сразу
+    _shift_last_sent(email, 61)
+    login = client.post("/auth/login", data={"username": email, "password": "secret123"})
+    assert login.json()["detail"]["retry_after_seconds"] == 0
     _cleanup(email)
+    _cleanup_throttle(email)
+
+
+def test_resend_during_cooldown_says_how_long_to_wait(monkeypatch):
+    """Сценарий бага: письмо при регистрации, сразу запрос со вкладки «Вход»."""
+    email = "cooldown-honest@example.com"
+    _cleanup(email)
+    _cleanup_throttle(email)
+    client, sent = _client(monkeypatch)
+    monkeypatch.setattr(main, "EMAIL_RESEND_COOLDOWN_SECONDS", 60)
+    client.post("/auth/register", json={"email": email, "password": "secret123"})
+    assert len(sent) == 1
+
+    _shift_last_sent(email, 20)
+    data = client.post("/auth/resend-verification", json={"email": email}).json()
+    assert data["throttled"] is True
+    assert 39 <= data["retry_after_seconds"] <= 40
+    assert "через" in data["message"]
+    assert len(sent) == 1  # письмо не ушло — и сервер это честно сказал
+
+    _shift_last_sent(email, 61)
+    data = client.post("/auth/resend-verification", json={"email": email}).json()
+    assert data["throttled"] is False
+    assert data["retry_after_seconds"] == 60
+    assert len(sent) == 2
+    _cleanup(email)
+    _cleanup_throttle(email)
+
+
+def test_resend_answers_do_not_reveal_registration(monkeypatch):
+    registered, unknown = "known-addr@example.com", "unknown-addr@example.com"
+    for email in (registered, unknown):
+        _cleanup(email)
+        _cleanup_throttle(email)
+    client, sent = _client(monkeypatch)
+    monkeypatch.setattr(main, "EMAIL_RESEND_COOLDOWN_SECONDS", 60)
+    client.post("/auth/register", json={"email": registered, "password": "secret123"})
+    _shift_last_sent(registered, 61)  # письмо при регистрации было давно
+
+    first = [client.post("/auth/resend-verification", json={"email": e}).json() for e in (registered, unknown)]
+    second = [client.post("/auth/resend-verification", json={"email": e}).json() for e in (registered, unknown)]
+    # первый запрос: одинаковый ответ «отправили»
+    assert first[0] == first[1]
+    # второй сразу за ним: одинаковое «подождите» (секунды могут отличаться на 1 из-за округления)
+    assert second[0]["throttled"] is second[1]["throttled"] is True
+    assert abs(second[0]["retry_after_seconds"] - second[1]["retry_after_seconds"]) <= 1
+    assert [to for to, _ in sent] == [registered, registered]  # на неизвестный адрес писем нет
+    for email in (registered, unknown):
+        _cleanup(email)
+        _cleanup_throttle(email)

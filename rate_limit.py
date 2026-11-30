@@ -41,7 +41,15 @@ DEFAULT_RATE_LIMIT_RULES: tuple[RateLimitRule, ...] = (
         limit=10,
         window_seconds=60,
         methods=("POST",),
-        exact_paths=("/auth/login", "/auth/register", "/auth/resend-verification", "/auth/verify-email"),
+        exact_paths=(
+            "/auth/login",
+            "/auth/register",
+            "/auth/resend-verification",
+            "/auth/verify-email",
+            "/auth/forgot-password",
+            "/auth/reset-password",
+            "/auth/change-password",
+        ),
     ),
     RateLimitRule(
         name="tpmpk_appointment",
