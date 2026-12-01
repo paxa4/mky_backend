@@ -98,3 +98,35 @@ def send_verification_email(to: str, token: str) -> None:
         logger.info("[email] verification email sent to %s", to)
     except Exception as exc:  # noqa: BLE001 — любая ошибка SMTP не должна ронять приложение
         logger.error("[email] failed to send verification email to %s: %s", to, exc)
+
+
+def build_password_reset_link(token: str) -> str:
+    # Не /auth/...: такие пути nginx отдаёт бэкенду, а это страница фронтенда
+    return f"{FRONTEND_URL}/reset-password?token={quote(token)}"
+
+
+def send_password_reset_email(to: str, token: str) -> None:
+    """Письмо со ссылкой для сброса пароля. Как и письмо подтверждения, ошибки только пишет в лог."""
+    link = build_password_reset_link(token)
+    subject = "Восстановление пароля на сайте МКУ ИМЦРО"
+    text = (
+        "Здравствуйте!\n\n"
+        "Мы получили запрос на смену пароля для вашего аккаунта на сайте МКУ ИМЦРО. "
+        "Чтобы задать новый пароль, перейдите по ссылке:\n\n"
+        f"{link}\n\n"
+        "Ссылка действует 1 час и только один раз. "
+        "Если вы не запрашивали смену пароля, просто проигнорируйте это письмо — пароль останется прежним."
+    )
+    html = f"""\
+<p>Здравствуйте!</p>
+<p>Мы получили запрос на смену пароля для вашего аккаунта на сайте МКУ ИМЦРО.
+Чтобы задать новый пароль, нажмите на кнопку:</p>
+<p><a href="{link}" style="display:inline-block;padding:10px 20px;background:#1d4ed8;color:#ffffff;text-decoration:none;border-radius:6px">Задать новый пароль</a></p>
+<p>Или скопируйте ссылку в браузер:<br><a href="{link}">{link}</a></p>
+<p style="color:#64748b">Ссылка действует 1 час и только один раз. Если вы не запрашивали смену пароля, просто проигнорируйте это письмо — пароль останется прежним.</p>
+"""
+    try:
+        send_email(to, subject, text, html)
+        logger.info("[email] password reset email sent to %s", to)
+    except Exception as exc:  # noqa: BLE001
+        logger.error("[email] failed to send password reset email to %s: %s", to, exc)

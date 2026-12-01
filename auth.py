@@ -19,6 +19,8 @@ ACCESS_TOKEN_TYPE = "access"
 REFRESH_TOKEN_TYPE = "refresh"
 EMAIL_VERIFY_TOKEN_TYPE = "email_verify"
 EMAIL_VERIFY_TOKEN_EXPIRE_HOURS = int(os.getenv("EMAIL_VERIFY_TOKEN_EXPIRE_HOURS", "24"))
+PASSWORD_RESET_TOKEN_TYPE = "password_reset"
+PASSWORD_RESET_TOKEN_EXPIRE_MINUTES = int(os.getenv("PASSWORD_RESET_TOKEN_EXPIRE_MINUTES", "60"))
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/login")
 optional_oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/login", auto_error=False)
@@ -89,6 +91,11 @@ def _get_user_from_token(token: str, db: Session, expected_type: str = ACCESS_TO
     user = db.query(User).filter(User.email == token_data.email).first()
     if user is None:
         raise credentials_exception
+    # ver — номер версии пароля на момент входа. После смены или сброса пароля
+    # token_version растёт, и все выданные раньше access/refresh токены перестают действовать.
+    # Токены без ver (выданы до появления этой проверки) считаются версией 0.
+    if int(payload.get("ver", 0) or 0) != int(getattr(user, "token_version", 0) or 0):
+        raise credentials_exception
     return user
 
 
@@ -136,3 +143,34 @@ def decode_email_verification_token(token: str) -> str:
     if payload.get("type") != EMAIL_VERIFY_TOKEN_TYPE or not payload.get("sub"):
         raise invalid
     return payload["sub"]
+
+
+# ── Сброс пароля ──────────────────────────────────────────────────────────────
+
+def create_password_reset_token(email: str, token_version: int) -> str:
+    """
+    Токен для ссылки «сбросить пароль». Тип 'password_reset' — для входа он не годится.
+    ver — номер версии пароля пользователя: после смены пароля номер растёт,
+    и эта ссылка перестаёт работать (одноразовость).
+    """
+    return _create_token(
+        data={"sub": email, "ver": int(token_version or 0)},
+        token_type=PASSWORD_RESET_TOKEN_TYPE,
+        expires_delta=timedelta(minutes=PASSWORD_RESET_TOKEN_EXPIRE_MINUTES),
+    )
+
+
+def decode_password_reset_token(token: str) -> tuple[str, int]:
+    """Проверяет подпись, срок и тип. Возвращает (email, ver) или выбрасывает HTTP 400."""
+    invalid = HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail="Ссылка для сброса пароля недействительна или устарела. Запросите новую.",
+    )
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+    except JWTError:
+        raise invalid
+    version = payload.get("ver")
+    if payload.get("type") != PASSWORD_RESET_TOKEN_TYPE or not payload.get("sub") or not isinstance(version, int):
+        raise invalid
+    return payload["sub"], version
