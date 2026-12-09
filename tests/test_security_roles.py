@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from importlib import import_module
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -12,7 +13,8 @@ from database import Base, get_db
 from dom_uchitelya.router import router as dom_uchitelya_router
 from models import User, UserRole
 from models.tpmpk import TPMPKAuditLog, TPMPKScheduleTemplate, TPMPKUser, TPMPKWorkingDay
-from datetime import time
+from datetime import datetime, time
+from zoneinfo import ZoneInfo
 from routers.certificates import router as certificates_router
 from routers.users import router as users_router
 
@@ -228,7 +230,11 @@ def test_tpmpk_admin_accepts_real_bearer_token_for_operator_role():
         assert response.status_code == 200, path
 
 
-def test_tpmpk_dashboard_initializes_schedule_on_sqlite_without_preseed():
+def test_tpmpk_dashboard_initializes_schedule_on_sqlite_without_preseed(monkeypatch):
+    monkeypatch.setattr(
+        import_module("api.tpmpk.router"), "_irkutsk_now",
+        lambda: datetime(2026, 12, 7, 8, 0, tzinfo=ZoneInfo("Asia/Irkutsk")),
+    )
     client, SessionLocal = _client_and_session_factory_for(tpmpk_router)
     db = SessionLocal()
     try:

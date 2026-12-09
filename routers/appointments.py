@@ -3,8 +3,10 @@ from sqlalchemy.orm import Session
 from typing import List
 
 from auth import get_current_user, get_optional_current_user
+from audit import record_audit
 from database import get_db
 from models import Appointment, User
+from permissions import require_permission
 from schemas import AppointmentCreate, AppointmentResponse
 
 router = APIRouter(prefix="/appointments", tags=["appointments"])
@@ -54,7 +56,10 @@ def get_my_appointments(
 
 # ====================== ПОЛУЧЕНИЕ ВСЕХ ЗАПИСЕЙ ======================
 @router.get("/", response_model=List[AppointmentResponse])
-def get_appointments(db: Session = Depends(get_db)):
+def get_appointments(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_permission("tpmpk", "view")),
+):
     """Получить список всех записей на приём"""
     return db.query(Appointment).order_by(
         Appointment.appointment_date, Appointment.appointment_time
@@ -63,11 +68,19 @@ def get_appointments(db: Session = Depends(get_db)):
 
 # ====================== УДАЛЕНИЕ ЗАПИСИ ======================
 @router.delete("/{appointment_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_appointment(appointment_id: int, db: Session = Depends(get_db)):
+def delete_appointment(
+    appointment_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_permission("tpmpk", "edit")),
+):
     """Удалить запись на приём"""
     appt = db.query(Appointment).filter_by(id=appointment_id).first()
     if not appt:
         raise HTTPException(status_code=404, detail="Запись не найдена")
     db.delete(appt)
+    record_audit(
+        db, current_user, action="Удаление записи на приём",
+        entity_type="appointment", entity_id=appointment_id,
+    )
     db.commit()
     return None

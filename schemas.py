@@ -396,6 +396,17 @@ class ArticleUpdate(BaseModel):
     hub_path: Optional[str] = Field(None, max_length=160)
     published_at: Optional[datetime] = None
 
+    @field_validator(
+        "title", "slug", "status", "body", "blocks", "attachments", "categories", "tags",
+        "sections", "publishing_scope", "is_pinned", "duplicate_to_main", "duplicate_to_events",
+        mode="before",
+    )
+    @classmethod
+    def _reject_explicit_null(cls, value):
+        if value is None:
+            raise ValueError("This field cannot be null; omit it to keep the current value")
+        return value
+
     @field_validator("slug")
     @classmethod
     def _normalize_slug(cls, value: str | None) -> str | None:

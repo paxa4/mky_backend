@@ -530,7 +530,7 @@ def test_admin_article_attachment_upload_accepts_documents(client):
 def test_admin_articles_alias_routes_match_news_routes(client):
     routes = {
         (route.path, tuple(sorted(route.methods or [])))
-        for route in client.app.routes
+        for route in router.routes
         if getattr(route, "path", "").startswith("/api/admin/")
     }
 
@@ -550,6 +550,9 @@ def test_admin_articles_alias_routes_match_news_routes(client):
     }
 
     assert expected_routes <= routes
+    for path, methods in expected_routes:
+        response = client.request(methods[0], path.replace("{article_id}", "1"))
+        assert response.status_code == 401, (path, methods, response.text)
 
 
 def test_public_hub_endpoint_filters_by_hub_and_section(client):

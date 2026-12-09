@@ -140,10 +140,9 @@ def test_tpmpk_slot_lock_schemas_are_importable():
     assert response.working_day_id == 1
 
 
-def test_zapis_requires_both_consents():
-    app = FastAPI()
-    app.include_router(router)
-    client = TestClient(app)
+@pytest.mark.parametrize("consent_pd,consent_special", [(True, False), (False, True), (False, False)])
+def test_zapis_requires_both_consents(consent_pd, consent_special):
+    client, _, _ = _tpmpk_client_with_day()
 
     payload = {
         "working_day_id": 1,
@@ -153,8 +152,8 @@ def test_zapis_requires_both_consents():
         "child_registered_irkutsk": True,
         "document_readiness": "full",
         "parent_phone": "+71234567890",
-        "consent_pd": True,
-        "consent_special": False,
+        "consent_pd": consent_pd,
+        "consent_special": consent_special,
     }
 
     response = client.post("/api/tpmpk/zapis/", json=payload)

@@ -238,11 +238,6 @@ def _legacy_fields_from_section_keys(keys: list[str]) -> dict:
     return payload
 
 
-def _allowed_methodika_subjects(user) -> list[str]:
-    value = getattr(user, "allowed_methodika_subjects", None) or []
-    return [str(item) for item in value if str(item).strip()]
-
-
 def _user_id(user) -> int | None:
     value = getattr(user, "id", None)
     try:
@@ -264,18 +259,6 @@ def _ensure_methodist_article_access(role_name: str, user, payload: dict | None 
         return
     if article is not None:
         _ensure_article_owner(role_name, user, article)
-    allowed_subjects = _allowed_methodika_subjects(user)
-    if not allowed_subjects:
-        return
-    if payload is not None and payload.get("hub_kind") == "methodika" and not payload.get("methodika_subject"):
-        raise HTTPException(status_code=403, detail="methodist can publish methodika materials only with allowed methodika_subject")
-    subject = None
-    if payload is not None and "methodika_subject" in payload:
-        subject = payload.get("methodika_subject")
-    if subject is None and article is not None:
-        subject = article.methodika_subject
-    if subject and subject not in allowed_subjects:
-        raise HTTPException(status_code=403, detail="methodika_subject is not allowed for this methodist")
 
 
 def _is_home_article(values: dict) -> bool:
@@ -412,6 +395,8 @@ def _ensure_domu_editor_article_access(role_name: str, user, payload: dict | Non
         raise HTTPException(status_code=400, detail="dom_uchitelya_section is required")
     if any(values.get(key) for key in ("methodika_subject", "noko_section", "hub_kind", "hub_path")):
         raise HTTPException(status_code=403, detail="domu_editor can publish only to Dom uchitelya sections")
+    if any(not key.startswith("domu:") for key in _section_keys_from_payload(values)):
+        raise HTTPException(status_code=403, detail="domu_editor can publish only to Dom uchitelya sections")
 
 
 def _ensure_pin_limits(db: Session, payload: dict, current_article_id: int | None = None):
@@ -540,9 +525,6 @@ def _query_admin_news(db: Session, scopes: tuple[str, ...] | None = None, role_n
         if user_id is None:
             return {"items": []}
         query = query.filter(Article.author_id == user_id)
-        allowed_subjects = _allowed_methodika_subjects(user)
-        if allowed_subjects:
-            query = query.filter(Article.methodika_subject.in_(allowed_subjects))
     elif role_name == "domu_editor":
         user_id = _user_id(user)
         if user_id is None:

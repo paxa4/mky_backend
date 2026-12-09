@@ -91,6 +91,8 @@ def _get_user_from_token(token: str, db: Session, expected_type: str = ACCESS_TO
     user = db.query(User).filter(User.email == token_data.email).first()
     if user is None:
         raise credentials_exception
+    if not user.is_active:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Учётная запись отключена")
     # ver — номер версии пароля на момент входа. После смены или сброса пароля
     # token_version растёт, и все выданные раньше access/refresh токены перестают действовать.
     # Токены без ver (выданы до появления этой проверки) считаются версией 0.

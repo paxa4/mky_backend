@@ -643,10 +643,9 @@ def create_appointment(
     db: Session = Depends(get_db),
     current_user: User | None = Depends(get_optional_current_user),
 ):
-    _cleanup_expired_slot_locks(db)
     if not (data.consent_pd and data.consent_special):
         raise HTTPException(status_code=400, detail="Требуются оба согласия")
-
+    _cleanup_expired_slot_locks(db)
 
     day = db.query(TPMPKWorkingDay).filter(TPMPKWorkingDay.id == data.working_day_id).first()
     if not day:
