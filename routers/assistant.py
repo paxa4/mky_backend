@@ -6,6 +6,7 @@ from sqlalchemy import or_
 from typing import Any
 from auth import get_current_user, get_optional_current_user
 from database import SessionLocal, get_db
+from rate_limit import client_ip
 from models import (
     Appointment,
     AssistantChatMessage,
@@ -427,8 +428,8 @@ def _rate_limit_enabled() -> bool:
 def _rate_limit_key(request: Request, user: User | None) -> str:
     if user is not None:
         return f"user:{user.id}"
-    host = request.client.host if request.client else "unknown"
-    return f"anonymous:{host}"
+    # за nginx request.client.host — адрес самого nginx; без этого все гости делили один лимит
+    return f"anonymous:{client_ip(request)}"
 
 
 def _cleanup_rate_limit_buckets_unlocked(now: float, settings: AssistantSettings | None = None) -> None:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import math
 import os
 import time
@@ -200,18 +201,51 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         return response
 
 
-def _client_identity(request: Request) -> str:
-    forwarded_for = request.headers.get("x-forwarded-for")
-    if forwarded_for:
-        return forwarded_for.split(",", 1)[0].strip() or "unknown"
+# Откуда принимаем заголовок X-Real-IP: локальный адрес и внутренние сети Docker,
+# то есть наш nginx. Он сам выставляет X-Real-IP = $remote_addr, затирая
+# значение от клиента. Можно переопределить: TRUSTED_PROXY_NETWORKS=172.18.0.0/16
+DEFAULT_TRUSTED_PROXY_NETWORKS = "127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7"
 
-    real_ip = request.headers.get("x-real-ip")
-    if real_ip:
-        return real_ip.strip()
 
-    if request.client and request.client.host:
-        return request.client.host
-    return "unknown"
+def _parse_ip(value: str | None) -> str | None:
+    try:
+        return str(ipaddress.ip_address((value or "").strip()))
+    except ValueError:
+        return None
+
+
+def _is_trusted_proxy(peer_ip: str) -> bool:
+    networks = os.getenv("TRUSTED_PROXY_NETWORKS", DEFAULT_TRUSTED_PROXY_NETWORKS)
+    address = ipaddress.ip_address(peer_ip)
+    for item in networks.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        try:
+            if address in ipaddress.ip_network(item, strict=False):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def client_ip(request: Request) -> str:
+    """Настоящий адрес клиента для лимитов.
+
+    X-Forwarded-For не используем: его присылает сам клиент, и подменой можно
+    обойти лимит (подбор паролей, спам письмами). X-Real-IP принимаем только
+    от нашего прокси; при прямом обращении считаем по адресу соединения.
+    """
+    peer = request.client.host if request.client and request.client.host else None
+    peer_ip = _parse_ip(peer)
+    if peer_ip and _is_trusted_proxy(peer_ip) and request.scope.get("headers") is not None:
+        real_ip = _parse_ip(request.headers.get("x-real-ip"))
+        if real_ip:
+            return real_ip
+    return peer or "unknown"
+
+
+_client_identity = client_ip
 
 
 def _normalize_path(path: str) -> str:
