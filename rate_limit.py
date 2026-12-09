@@ -78,17 +78,32 @@ DEFAULT_RATE_LIMIT_RULES: tuple[RateLimitRule, ...] = (
             "/api/admin/dom-uchitelya/news/upload-",
         ),
     ),
+    # Генерация грамот: раньше одно правило 12 / 10 мин на всё сразу — методист, выдающий
+    # грамоты по одной, упирался в лимит уже на 13-й, а предпросмотр Excel тоже его тратил.
+    # Тяжёлую пакетную генерацию ограничиваем строго, одиночную и предпросмотр — мягче.
     RateLimitRule(
-        name="certificate_generation",
+        name="certificate_batch",
         limit=12,
         window_seconds=10 * 60,
         methods=("POST",),
+        exact_paths=("/certificates/batch",),
+    ),
+    RateLimitRule(
+        name="certificate_single",
+        limit=120,
+        window_seconds=10 * 60,
+        methods=("POST",),
         exact_paths=(
-            "/certificates/batch",
-            "/certificates/excel/inspect",
             "/certificates/generate",
             "/certificates/manual",
         ),
+    ),
+    RateLimitRule(
+        name="certificate_excel_inspect",
+        limit=60,
+        window_seconds=10 * 60,
+        methods=("POST",),
+        exact_paths=("/certificates/excel/inspect",),
     ),
     RateLimitRule(
         name="admin_mutation",

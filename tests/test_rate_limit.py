@@ -62,7 +62,8 @@ def test_default_rules_cover_sensitive_api_only():
     assert find_rate_limit_rule("POST", "/api/tpmpk/zapis/").name == "tpmpk_appointment"
     assert find_rate_limit_rule("POST", "/api/tpmpk/slot-locks/").name == "tpmpk_slot_locks"
     assert find_rate_limit_rule("DELETE", "/api/tpmpk/slot-locks/").name == "tpmpk_slot_locks"
-    assert find_rate_limit_rule("POST", "/certificates/generate").name == "certificate_generation"
+    assert find_rate_limit_rule("POST", "/certificates/generate").name == "certificate_single"
+    assert find_rate_limit_rule("POST", "/certificates/batch").name == "certificate_batch"
     assert find_rate_limit_rule("POST", "/api/admin/articles/upload-cover/").name == "uploads"
     assert find_rate_limit_rule("PUT", "/users/roles/1/permissions/").name == "admin_mutation"
 
