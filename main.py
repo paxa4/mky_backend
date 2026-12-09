@@ -18,7 +18,7 @@ import os
 import re
 from typing import Any
 
-from security_config import validate_production_settings
+from security_config import is_production, validate_production_settings
 
 # Первым делом: в продакшене не запускаемся с ключами-заглушками.
 validate_production_settings()
@@ -373,7 +373,17 @@ async def lifespan(app: FastAPI):
 
 # ── FastAPI ───────────────────────────────────────────────────────────────────
 
-app = FastAPI(lifespan=lifespan, title="ИМЦРО API", docs_url=None)
+# В продакшене документация API (/docs, /redoc, /openapi.json) не отдаётся:
+# полный список эндпоинтов помогает искать уязвимости.
+_API_DOCS_ENABLED = not is_production()
+
+app = FastAPI(
+    lifespan=lifespan,
+    title="ИМЦРО API",
+    docs_url=None,
+    redoc_url="/redoc" if _API_DOCS_ENABLED else None,
+    openapi_url="/openapi.json" if _API_DOCS_ENABLED else None,
+)
 
 app.add_middleware(RateLimitMiddleware)
 
@@ -390,9 +400,10 @@ app.add_middleware(
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
 
-@app.get("/docs", include_in_schema=False)
-def local_docs():
-    return HTMLResponse(local_openapi_docs_html())
+if _API_DOCS_ENABLED:
+    @app.get("/docs", include_in_schema=False)
+    def local_docs():
+        return HTMLResponse(local_openapi_docs_html())
 
 
 @app.get("/health", include_in_schema=False)
