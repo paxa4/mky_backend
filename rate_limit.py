@@ -59,6 +59,15 @@ DEFAULT_RATE_LIMIT_RULES: tuple[RateLimitRule, ...] = (
         methods=("POST",),
         exact_paths=("/api/tpmpk/zapis",),
     ),
+    # Подача практики доступна без входа; без лимита можно было завалить очередь
+    # модерации и журнал аудита заявками.
+    RateLimitRule(
+        name="practice_submission",
+        limit=10,
+        window_seconds=60 * 60,
+        methods=("POST",),
+        exact_paths=("/api/practices/submit",),
+    ),
     RateLimitRule(
         name="tpmpk_slot_locks",
         limit=30,
