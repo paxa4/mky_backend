@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from auth import hash_password, verify_password
 from models import User, UserRole
 from permissions import default_permissions_for_role, normalize_role_permissions
+from security_config import is_production
 
 
 DEV_TEST_USERS = [
@@ -57,6 +58,10 @@ DEV_TEST_USERS = [
 
 
 def dev_test_users_enabled() -> bool:
+    # В продакшене тестовые аккаунты (admin@mky.test и др.) не создаются никогда.
+    if is_production():
+        return False
+
     raw = os.getenv("ENABLE_DEV_TEST_USERS")
     if raw is not None:
         return raw.strip().lower() in {"1", "true", "yes", "on"}

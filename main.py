@@ -18,6 +18,11 @@ import os
 import re
 from typing import Any
 
+from security_config import validate_production_settings
+
+# Первым делом: в продакшене не запускаемся с ключами-заглушками.
+validate_production_settings()
+
 from database import engine, Base, SessionLocal, format_database_connection_error, get_db
 from dev_seed import ensure_dev_test_users
 from assistant_settings import (

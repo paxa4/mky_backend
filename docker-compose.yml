@@ -31,10 +31,11 @@ services:
       DB_HOST: db
       DB_PORT: 5432
       DB_NAME: ${DB_NAME:-mky_db}
+      APP_ENV: ${APP_ENV:-development}
       SECRET_KEY: ${SECRET_KEY:-change-this-secret-in-dev}
       PD_ENCRYPTION_KEY: ${PD_ENCRYPTION_KEY:-change-this-key-in-dev}
       RATE_LIMIT_ENABLED: ${RATE_LIMIT_ENABLED:-true}
-      ENABLE_DEV_TEST_USERS: "${ENABLE_DEV_TEST_USERS:-true}"
+      ENABLE_DEV_TEST_USERS: "${ENABLE_DEV_TEST_USERS:-false}"
       HF_HOME: /cache/huggingface
       HF_HUB_CACHE: /cache/huggingface/hub
       HF_HUB_DISABLE_XET: "1"
