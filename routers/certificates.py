@@ -6,6 +6,7 @@ from io import BytesIO
 import os
 import zipfile
 import re
+import uuid
 from datetime import datetime
 from urllib.parse import quote
 from database import get_db
@@ -33,6 +34,7 @@ from utils.excel_batch import (
 from utils.certificate_text import extract_placeholders, merge_legacy_variables
 from utils.name_declension import prepare_certificate_variables, prepare_certificate_variables_with_warnings
 from reportlab.lib.utils import ImageReader
+from PIL import Image, UnidentifiedImageError
 from permissions import require_certificate_manager_user
 
 router = APIRouter(
@@ -133,6 +135,46 @@ def _safe_upload_name(filename: str) -> str:
     return safe or "upload"
 
 
+# Картинки для грамот: только эти форматы. SVG и HTML запрещены — браузер
+# выполняет скрипты внутри них, а файлы отдаются с домена сайта.
+_ALLOWED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
+_IMAGE_FORMAT_EXTENSIONS = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp"}
+_MAX_IMAGE_UPLOAD_BYTES = 8 * 1024 * 1024  # 8 МБ
+_IMAGE_UPLOAD_ERROR = "Можно загрузить только изображение JPG, PNG или WebP"
+
+
+async def _save_uploaded_image(file: UploadFile, upload_dir: str) -> str:
+    """Проверяет, что файл — настоящая картинка, и сохраняет под случайным именем.
+
+    Заголовку Content-Type и имени файла не доверяем: их задаёт клиент.
+    Возвращает имя сохранённого файла.
+    """
+    ext = os.path.splitext(file.filename or "")[1].lower()
+    if ext not in _ALLOWED_IMAGE_EXTENSIONS:
+        raise HTTPException(status_code=400, detail=_IMAGE_UPLOAD_ERROR)
+
+    content = await file.read()
+    if len(content) > _MAX_IMAGE_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Файл слишком большой")
+
+    try:
+        with Image.open(BytesIO(content)) as image:
+            image_format = image.format
+            image.verify()  # проверяет структуру файла, не загружая его целиком
+    except (UnidentifiedImageError, OSError, SyntaxError, ValueError, Image.DecompressionBombError):
+        raise HTTPException(status_code=400, detail=_IMAGE_UPLOAD_ERROR) from None
+
+    real_ext = _IMAGE_FORMAT_EXTENSIONS.get(image_format)
+    if real_ext is None:
+        raise HTTPException(status_code=400, detail=_IMAGE_UPLOAD_ERROR)
+
+    os.makedirs(upload_dir, exist_ok=True)
+    filename = f"{uuid.uuid4().hex}{real_ext}"
+    with open(os.path.join(upload_dir, filename), "wb") as buffer:
+        buffer.write(content)
+    return filename
+
+
 def _font_family_from_filename(filename: str) -> str:
     stem = os.path.splitext(os.path.basename(filename or ""))[0]
     stem = re.sub(r"^\d{8}_\d{6}_", "", stem)
@@ -213,58 +255,19 @@ def _excel_column_matches(headers: List[str], variables: List[str]) -> tuple[Lis
 # ====================== ЗАГРУЗКА ФАЙЛОВ ======================
 @router.post("/upload-background")
 async def upload_background(file: UploadFile = File(...)):
-    if not (file.content_type or "").startswith("image/"):
-        raise HTTPException(status_code=400, detail="Только изображения")
-    
-    upload_dir = "static/certificates/backgrounds"
-    os.makedirs(upload_dir, exist_ok=True)
-    filename = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{_safe_upload_name(file.filename)}"
-    file_path = os.path.join(upload_dir, filename)
-
-    content = await file.read()
-    if len(content) > 8 * 1024 * 1024:
-        raise HTTPException(status_code=413, detail="Файл слишком большой")
-    with open(file_path, "wb") as buffer:
-        buffer.write(content)
-    
+    filename = await _save_uploaded_image(file, "static/certificates/backgrounds")
     return {"background_url": f"/static/certificates/backgrounds/{filename}"}
 
 
 @router.post("/upload-facsimile")
 async def upload_facsimile(file: UploadFile = File(...)):
-    if not (file.content_type or "").startswith("image/"):
-        raise HTTPException(status_code=400, detail="Только изображения")
-    
-    upload_dir = "static/certificates/facsimiles"
-    os.makedirs(upload_dir, exist_ok=True)
-    filename = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{_safe_upload_name(file.filename)}"
-    file_path = os.path.join(upload_dir, filename)
-
-    content = await file.read()
-    if len(content) > 8 * 1024 * 1024:
-        raise HTTPException(status_code=413, detail="Файл слишком большой")
-    with open(file_path, "wb") as buffer:
-        buffer.write(content)
-    
+    filename = await _save_uploaded_image(file, "static/certificates/facsimiles")
     return {"facsimile_url": f"/static/certificates/facsimiles/{filename}"}
 
 
 @router.post("/upload-image")
 async def upload_certificate_image(file: UploadFile = File(...)):
-    if not (file.content_type or "").startswith("image/"):
-        raise HTTPException(status_code=400, detail="Только изображения")
-
-    upload_dir = "static/certificates/images"
-    os.makedirs(upload_dir, exist_ok=True)
-    filename = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{_safe_upload_name(file.filename)}"
-    file_path = os.path.join(upload_dir, filename)
-
-    content = await file.read()
-    if len(content) > 8 * 1024 * 1024:
-        raise HTTPException(status_code=413, detail="Файл слишком большой")
-    with open(file_path, "wb") as buffer:
-        buffer.write(content)
-
+    filename = await _save_uploaded_image(file, "static/certificates/images")
     return {"image_url": f"/static/certificates/images/{filename}", "source_url": f"/static/certificates/images/{filename}"}
 
 
