@@ -58,6 +58,7 @@ from routers.assistant import (
     mark_assistant_warmup_completed,
     set_assistant_last_error,
     assistant_startup_error_message,
+    require_assistant_admin,
     EMBEDDINGS,
 )
 from routers.certificates import router as certificates_router
@@ -610,9 +611,11 @@ def _run_reindex_bg():
 
 
 # ── Служебные эндпоинты обновления ───────────────────────────────────────────
+# Только для admin и methodist (require_assistant_admin): без проверки любой мог
+# очистить индекс ассистента (/admin/reindex) и нагрузить сервер.
 
 @app.get("/admin/update/status")
-def update_status():
+def update_status(_: User = Depends(require_assistant_admin)):
     """Статус планировщика + текущей фоновой задачи."""
     scheduler_info = _scheduler.status() if _scheduler else {"error": "Планировщик не запущен"}
     return {
@@ -648,25 +651,25 @@ def _start_incremental(
 
 
 @app.post("/admin/update/run")
-def update_run_now(background_tasks: BackgroundTasks):
+def update_run_now(background_tasks: BackgroundTasks, _: User = Depends(require_assistant_admin)):
     """Инкрементальное обновление обоих источников (сайт + S3)."""
     return _start_incremental(background_tasks, ["site", "s3"], "incremental")
 
 
 @app.post("/admin/update/site")
-def update_site_only(background_tasks: BackgroundTasks):
+def update_site_only(background_tasks: BackgroundTasks, _: User = Depends(require_assistant_admin)):
     """Инкрементальное обновление только страниц сайта."""
     return _start_incremental(background_tasks, ["site"], "incremental_site")
 
 
 @app.post("/admin/update/docs")
-def update_docs_only(background_tasks: BackgroundTasks):
+def update_docs_only(background_tasks: BackgroundTasks, _: User = Depends(require_assistant_admin)):
     """Инкрементальное обновление только документов из Yandex S3."""
     return _start_incremental(background_tasks, ["s3"], "incremental_docs")
 
 
 @app.post("/admin/reindex")
-def full_reindex(background_tasks: BackgroundTasks):
+def full_reindex(background_tasks: BackgroundTasks, _: User = Depends(require_assistant_admin)):
     """
     Полная переиндексация в фоне — очищает индекс и строит заново.
     Возвращает ответ сразу, переиндексация идёт в фоне (несколько минут).

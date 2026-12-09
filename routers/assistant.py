@@ -1467,6 +1467,10 @@ def _require_settings_admin(current_user: User = Depends(get_current_user)) -> U
     return current_user
 
 
+# Для служебных эндпоинтов обновления индекса в main.py: те же роли, что меняют настройки ассистента.
+require_assistant_admin = _require_settings_admin
+
+
 def _require_quality_reviewer(current_user: User = Depends(get_current_user)) -> User:
     """Список диалогов с вопросами и email пользователей — только сотрудникам."""
     if _settings_role_name(current_user) not in _ASSISTANT_STAFF_ROLES:
