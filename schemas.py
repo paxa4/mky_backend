@@ -950,6 +950,7 @@ class GeneratedCertificateResponse(BaseModel):
     id: int
     template_id: int
     recipient_id: Optional[int]
+    recipient_name: Optional[str] = None
     event_name: Optional[str]
     file_url: str
     generated_by_id: int

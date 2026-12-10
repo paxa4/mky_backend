@@ -684,6 +684,7 @@ async def batch_generate_certificates(
     archive_name: Optional[str] = Form(None),
     response_mode: str = Form("zip"),
     db: Session = Depends(get_db),
+    current_user: User = Depends(require_certificate_manager_user),
 ):
     """
     Пакетная генерация PDF по списку ФИО из Excel. Ответ — ZIP со всеми грамотами.
@@ -819,16 +820,52 @@ async def batch_generate_certificates(
 
     payload = zip_buffer.getvalue()
     archive_filename = _build_archive_filename(archive_name)
-    if str(response_mode or "").strip().lower() == "json":
-        output_dir = "static/certificates/generated"
-        os.makedirs(output_dir, exist_ok=True)
-        stored_filename = f"batch_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.zip"
-        file_path = os.path.join(output_dir, stored_filename)
-        with open(file_path, "wb") as f:
-            f.write(payload)
+    json_response = str(response_mode or "").strip().lower() == "json"
+    output_dir = "static/certificates/generated"
+    os.makedirs(output_dir, exist_ok=True)
+    saved_paths = []
+    archive_url = None
+    try:
+        # Count a batch as individual issued certificates and retain their PDFs.
+        # Generation must finish successfully before saving any history records.
+        with zipfile.ZipFile(BytesIO(payload)) as archive:
+            for row, entry_name in zip(excel.rows, pdf_names):
+                stored_filename = f"batch_{uuid.uuid4().hex}.pdf"
+                file_path = os.path.join(output_dir, stored_filename)
+                saved_paths.append(file_path)
+                with open(file_path, "wb") as target:
+                    target.write(archive.read(entry_name))
+                db.add(GeneratedCertificate(
+                    template_id=template.id,
+                    recipient_id=None,
+                    recipient_name=(row.get(excel.fio_column, "").strip() or None) if excel.fio_column else None,
+                    event_name=extra_vars.get("Мероприятие", ""),
+                    file_url=f"/static/certificates/generated/{stored_filename}",
+                    generated_by_id=current_user.id,
+                ))
+        if json_response:
+            stored_filename = f"batch_{uuid.uuid4().hex}.zip"
+            file_path = os.path.join(output_dir, stored_filename)
+            saved_paths.append(file_path)
+            with open(file_path, "wb") as target:
+                target.write(payload)
+            archive_url = f"/static/certificates/generated/{stored_filename}"
+        record_audit(
+            db, current_user, action="Выпуск грамот", entity_type="certificate",
+            details={"template_name": template.name, "count": len(excel.rows)},
+        )
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        for file_path in saved_paths:
+            if os.path.exists(file_path):
+                os.remove(file_path)
+        raise HTTPException(status_code=500, detail="Не удалось сохранить историю выпуска грамот") from exc
+
+    if json_response:
         return JSONResponse(
             {
-                "file_url": f"/static/certificates/generated/{stored_filename}",
+                "file_url": archive_url,
                 "filename": archive_filename,
                 "count": len(excel.rows),
             }
@@ -913,7 +950,7 @@ def manual_generate_certificate(
 
         output_dir = "static/certificates/generated"
         os.makedirs(output_dir, exist_ok=True)
-        filename = f"manual_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf"
+        filename = f"manual_{uuid.uuid4().hex}.pdf"
         file_path = os.path.join(output_dir, filename)
 
         with open(file_path, "wb") as f:
@@ -924,11 +961,17 @@ def manual_generate_certificate(
         cert = GeneratedCertificate(
             template_id=template.id,
             recipient_id=None,
+            recipient_name=fio,
             event_name=event,
             file_url=file_url,
             generated_by_id=current_user.id,
         )
         db.add(cert)
+        db.flush()
+        record_audit(
+            db, current_user, action="Выпуск грамоты", entity_type="certificate", entity_id=cert.id,
+            details={"template_name": template.name, "recipient_name": fio},
+        )
         db.commit()
         db.refresh(cert)
 
@@ -988,7 +1031,7 @@ def generate_certificate(
 
         output_dir = "static/certificates/generated"
         os.makedirs(output_dir, exist_ok=True)
-        filename = f"cert_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf"
+        filename = f"cert_{uuid.uuid4().hex}.pdf"
         file_path = os.path.join(output_dir, filename)
 
         with open(file_path, "wb") as f:
@@ -1001,12 +1044,18 @@ def generate_certificate(
         cert = GeneratedCertificate(
             template_id=template.id,
             recipient_id=request.recipient_id,
+            recipient_name=next((str(request.variables[key]).strip() for key in ("ФИО", "фио", "fio", "FIO") if request.variables.get(key)), None),
             event_name=event_snapshot,
             file_url=file_url,
             generated_by_id=current_user.id,
         )
 
         db.add(cert)
+        db.flush()
+        record_audit(
+            db, current_user, action="Выпуск грамоты", entity_type="certificate", entity_id=cert.id,
+            details={"template_name": template.name, "recipient_name": cert.recipient_name},
+        )
         db.commit()
         db.refresh(cert)
 

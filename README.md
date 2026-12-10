@@ -2,6 +2,10 @@
 
 FastAPI backend для проекта MKY / EduIrk: API, авторизация, роли, статьи, разделы Дома учителя, запись ТПМПК, шаблоны и генерация грамот.
 
+Настройка рабочего сервера, собственных ключей GigaChat, SMTP, БД и обновление
+дашборда описаны в [DEPLOYMENT.md](DEPLOYMENT.md). Пример без действующих
+секретов: [.env.production.example](.env.production.example).
+
 ## Docker
 Запустите Docker
 Из корня backend-репозитория:

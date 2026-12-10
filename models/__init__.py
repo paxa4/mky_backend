@@ -261,6 +261,7 @@ class GeneratedCertificate(Base):
     id = Column(Integer, primary_key=True, index=True)
     template_id = Column(Integer, ForeignKey("certificate_templates.id"), nullable=False)
     recipient_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    recipient_name = Column(Text, nullable=True)
     event_name = Column(String(300), nullable=True)
     file_url = Column(String(500), nullable=False)
     generated_by_id = Column(Integer, ForeignKey("users.id"), nullable=False)
