@@ -18,6 +18,11 @@ import os
 import re
 from typing import Any
 
+from security_config import is_production, validate_production_settings
+
+# Первым делом: в продакшене не запускаемся с ключами-заглушками.
+validate_production_settings()
+
 from database import engine, Base, SessionLocal, format_database_connection_error, get_db
 from dev_seed import ensure_dev_test_users
 from assistant_settings import (
@@ -53,6 +58,7 @@ from routers.assistant import (
     mark_assistant_warmup_completed,
     set_assistant_last_error,
     assistant_startup_error_message,
+    require_assistant_admin,
     EMBEDDINGS,
 )
 from routers.certificates import router as certificates_router
@@ -367,7 +373,17 @@ async def lifespan(app: FastAPI):
 
 # ── FastAPI ───────────────────────────────────────────────────────────────────
 
-app = FastAPI(lifespan=lifespan, title="ИМЦРО API", docs_url=None)
+# В продакшене документация API (/docs, /redoc, /openapi.json) не отдаётся:
+# полный список эндпоинтов помогает искать уязвимости.
+_API_DOCS_ENABLED = not is_production()
+
+app = FastAPI(
+    lifespan=lifespan,
+    title="ИМЦРО API",
+    docs_url=None,
+    redoc_url="/redoc" if _API_DOCS_ENABLED else None,
+    openapi_url="/openapi.json" if _API_DOCS_ENABLED else None,
+)
 
 app.add_middleware(RateLimitMiddleware)
 
@@ -384,9 +400,10 @@ app.add_middleware(
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
 
-@app.get("/docs", include_in_schema=False)
-def local_docs():
-    return HTMLResponse(local_openapi_docs_html())
+if _API_DOCS_ENABLED:
+    @app.get("/docs", include_in_schema=False)
+    def local_docs():
+        return HTMLResponse(local_openapi_docs_html())
 
 
 @app.get("/health", include_in_schema=False)
@@ -605,9 +622,11 @@ def _run_reindex_bg():
 
 
 # ── Служебные эндпоинты обновления ───────────────────────────────────────────
+# Только для admin и methodist (require_assistant_admin): без проверки любой мог
+# очистить индекс ассистента (/admin/reindex) и нагрузить сервер.
 
 @app.get("/admin/update/status")
-def update_status():
+def update_status(_: User = Depends(require_assistant_admin)):
     """Статус планировщика + текущей фоновой задачи."""
     scheduler_info = _scheduler.status() if _scheduler else {"error": "Планировщик не запущен"}
     return {
@@ -643,25 +662,25 @@ def _start_incremental(
 
 
 @app.post("/admin/update/run")
-def update_run_now(background_tasks: BackgroundTasks):
+def update_run_now(background_tasks: BackgroundTasks, _: User = Depends(require_assistant_admin)):
     """Инкрементальное обновление обоих источников (сайт + S3)."""
     return _start_incremental(background_tasks, ["site", "s3"], "incremental")
 
 
 @app.post("/admin/update/site")
-def update_site_only(background_tasks: BackgroundTasks):
+def update_site_only(background_tasks: BackgroundTasks, _: User = Depends(require_assistant_admin)):
     """Инкрементальное обновление только страниц сайта."""
     return _start_incremental(background_tasks, ["site"], "incremental_site")
 
 
 @app.post("/admin/update/docs")
-def update_docs_only(background_tasks: BackgroundTasks):
+def update_docs_only(background_tasks: BackgroundTasks, _: User = Depends(require_assistant_admin)):
     """Инкрементальное обновление только документов из Yandex S3."""
     return _start_incremental(background_tasks, ["s3"], "incremental_docs")
 
 
 @app.post("/admin/reindex")
-def full_reindex(background_tasks: BackgroundTasks):
+def full_reindex(background_tasks: BackgroundTasks, _: User = Depends(require_assistant_admin)):
     """
     Полная переиндексация в фоне — очищает индекс и строит заново.
     Возвращает ответ сразу, переиндексация идёт в фоне (несколько минут).

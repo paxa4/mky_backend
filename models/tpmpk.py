@@ -125,6 +125,8 @@ class TPMPKSlotLock(Base):
     working_day_id = Column(BigInteger, ForeignKey("tpmpk_working_day.id"), nullable=False)
     start_time = Column(Time, nullable=False)
     locked_by_session = Column(String(64), nullable=False)
+    # адрес посетителя: не больше TPMPK_MAX_SLOT_LOCKS_PER_IP удерживаемых слотов с одного IP
+    locked_by_ip = Column(String(45), nullable=True, index=True)
     expires_at = Column(DateTime(timezone=True), nullable=False)
 
 

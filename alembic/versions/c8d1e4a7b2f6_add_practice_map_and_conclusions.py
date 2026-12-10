@@ -47,7 +47,6 @@ def upgrade() -> None:
         "user_role",
         sa.column("id", sa.Integer()),
         sa.column("role_name", sa.String(length=50)),
-        sa.column("can_access_internal_docs", sa.Boolean()),
         sa.column("permissions", sa.JSON()),
     )
     bind = op.get_bind()
@@ -55,10 +54,12 @@ def upgrade() -> None:
         sa.select(role_table.c.id, role_table.c.permissions).where(role_table.c.role_name == "practice_expert")
     ).first()
     if role is None:
+        # can_access_internal_docs не указываем: на чистой базе этой колонки ещё нет
+        # (её добавляет utils/schema_patch.py при старте приложения, после миграций),
+        # а если колонка есть, она получит значение по умолчанию FALSE.
         bind.execute(
             role_table.insert().values(
                 role_name="practice_expert",
-                can_access_internal_docs=False,
                 permissions={"practice_expert": "edit"},
             )
         )

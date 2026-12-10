@@ -48,3 +48,4 @@ surya-ocr
 mammoth
 pytesseract
 pdf2image
+nh3

@@ -6,6 +6,7 @@ from sqlalchemy import or_
 from typing import Any
 from auth import get_current_user, get_optional_current_user
 from database import SessionLocal, get_db
+from rate_limit import client_ip
 from models import (
     Appointment,
     AssistantChatMessage,
@@ -427,8 +428,8 @@ def _rate_limit_enabled() -> bool:
 def _rate_limit_key(request: Request, user: User | None) -> str:
     if user is not None:
         return f"user:{user.id}"
-    host = request.client.host if request.client else "unknown"
-    return f"anonymous:{host}"
+    # за nginx request.client.host — адрес самого nginx; без этого все гости делили один лимит
+    return f"anonymous:{client_ip(request)}"
 
 
 def _cleanup_rate_limit_buckets_unlocked(now: float, settings: AssistantSettings | None = None) -> None:
@@ -1458,10 +1459,34 @@ def _settings_role_name(user: User) -> str:
     return (getattr(role, "role_name", None) or "").lower()
 
 
+_ASSISTANT_STAFF_ROLES = {"admin", "methodist"}
+
+
 def _require_settings_admin(current_user: User = Depends(get_current_user)) -> User:
-    if _settings_role_name(current_user) not in {"admin", "methodist"}:
+    if _settings_role_name(current_user) not in _ASSISTANT_STAFF_ROLES:
         raise HTTPException(status_code=403, detail="Недостаточно прав для изменения настроек ассистента.")
     return current_user
+
+
+# Для служебных эндпоинтов обновления индекса в main.py: те же роли, что меняют настройки ассистента.
+require_assistant_admin = _require_settings_admin
+
+
+def _require_quality_reviewer(current_user: User = Depends(get_current_user)) -> User:
+    """Список диалогов с вопросами и email пользователей — только сотрудникам."""
+    if _settings_role_name(current_user) not in _ASSISTANT_STAFF_ROLES:
+        raise HTTPException(status_code=403, detail="Недостаточно прав для просмотра качества ответов.")
+    return current_user
+
+
+def _ensure_can_access_answer(db: Session, message: AssistantChatMessage, current_user: User) -> None:
+    """Один ответ видит и оценивает сотрудник или владелец диалога (оценка в чате)."""
+    if _settings_role_name(current_user) in _ASSISTANT_STAFF_ROLES:
+        return
+    session = db.get(AssistantChatSession, message.assistant_session_id)
+    owner_id = getattr(session, "user_id", None)
+    if owner_id is None or owner_id != getattr(current_user, "id", None):
+        raise HTTPException(status_code=403, detail="Нет доступа к этому ответу ассистента.")
 
 
 def _drop_active_user_sessions() -> int:
@@ -1534,7 +1559,7 @@ def list_answer_quality(
     min_score: int | None = Query(None, ge=1, le=5),
     max_score: int | None = Query(None, ge=1, le=5),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(_require_quality_reviewer),
 ):
     if min_score is not None and max_score is not None and min_score > max_score:
         _validation_error("min_score не может быть больше max_score.")
@@ -1583,6 +1608,7 @@ def get_answer_quality(
     current_user: User = Depends(get_current_user),
 ):
     message = _get_answer_message_or_404(db, message_id)
+    _ensure_can_access_answer(db, message, current_user)
     return _answer_quality_payload(db, message)
 
 
@@ -1594,6 +1620,7 @@ def rate_answer_quality(
     current_user: User = Depends(get_current_user),
 ):
     message = _get_answer_message_or_404(db, message_id)
+    _ensure_can_access_answer(db, message, current_user)
     metadata = dict(message.message_metadata or {})
     metadata.pop("quality", None)
     manual_quality = _manual_quality_payload(

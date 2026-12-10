@@ -31,10 +31,11 @@ services:
       DB_HOST: db
       DB_PORT: 5432
       DB_NAME: ${DB_NAME:-mky_db}
+      APP_ENV: ${APP_ENV:-development}
       SECRET_KEY: ${SECRET_KEY:-change-this-secret-in-dev}
       PD_ENCRYPTION_KEY: ${PD_ENCRYPTION_KEY:-change-this-key-in-dev}
       RATE_LIMIT_ENABLED: ${RATE_LIMIT_ENABLED:-true}
-      ENABLE_DEV_TEST_USERS: "${ENABLE_DEV_TEST_USERS:-true}"
+      ENABLE_DEV_TEST_USERS: "${ENABLE_DEV_TEST_USERS:-false}"
       HF_HOME: /cache/huggingface
       HF_HUB_CACHE: /cache/huggingface/hub
       HF_HUB_DISABLE_XET: "1"
@@ -52,8 +53,11 @@ services:
       sh -c "alembic upgrade head &&
              uvicorn main:app --host 0.0.0.0 --port 8000"
     ports:
-      # Снаружи API доступен на http://localhost:8000
-      - "8000:8000"
+      # API доступен на http://localhost:8000 только с этого компьютера.
+      # Раньше порт открывался на всех интерфейсах, и на сервере бэкенд был виден
+      # из интернета в обход nginx (Docker обходит правила ufw).
+      # BACKEND_BIND_ADDRESS меняйте, только если понимаете зачем (см. чек-лист деплоя).
+      - "${BACKEND_BIND_ADDRESS:-127.0.0.1}:8000:8000"
     volumes:
       # Persistent данные — bind-mounts, чтобы контейнер видел уже существующие
       # локальные файлы (Chroma-БД с векторами, кэш OCR, загруженные шаблоны)

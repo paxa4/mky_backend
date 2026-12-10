@@ -4,8 +4,8 @@ import os
 import re
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import text
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from sqlalchemy import func, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -23,6 +23,7 @@ from api.tpmpk.schemas import (
     WorkingDayUpdate,
 )
 from database import get_db
+from rate_limit import client_ip
 from models import (
     TPMPKAuditLog,
     TPMPKAppointment,
@@ -42,6 +43,9 @@ DEFAULT_LUNCH_START = time(13, 0)
 DEFAULT_LUNCH_END = time(14, 0)
 DEFAULT_SLOT_MINUTES = 30
 SLOT_LOCK_TTL_SECONDS = 10 * 60
+# Сколько слотов можно одновременно удерживать с одного IP. Больше 1 — чтобы
+# несколько посетителей из одной сети (школа, офис) могли записываться одновременно.
+MAX_SLOT_LOCKS_PER_IP = max(1, int(os.getenv("TPMPK_MAX_SLOT_LOCKS_PER_IP", "5")))
 IRKUTSK_TZ = ZoneInfo("Asia/Irkutsk")
 TRANSFERABLE_STATUSES = {"new", "confirmed"}
 DUPLICATE_APPOINTMENT_MESSAGE = (
@@ -574,7 +578,7 @@ def get_slots(date_: date = Query(..., alias="date"), db: Session = Depends(get_
 
 
 @router.post("/slot-locks/", response_model=SlotLockResponse, status_code=status.HTTP_201_CREATED)
-def create_slot_lock(data: SlotLockRequest, db: Session = Depends(get_db)):
+def create_slot_lock(data: SlotLockRequest, request: Request, db: Session = Depends(get_db)):
     _cleanup_expired_slot_locks(db)
     day = _resolve_lock_day(db, working_day_id=data.working_day_id, selected_date=data.date)
     lock = _ensure_slot_can_be_locked(
@@ -583,7 +587,28 @@ def create_slot_lock(data: SlotLockRequest, db: Session = Depends(get_db)):
         start_time=data.start_time,
         session_id=data.session_id,
     )
-    expires_at = _utc_now() + timedelta(seconds=SLOT_LOCK_TTL_SECONDS)
+    now = _utc_now()
+    expires_at = now + timedelta(seconds=SLOT_LOCK_TTL_SECONDS)
+    ip = client_ip(request)
+
+    if lock is None:
+        # Защита от анонимной блокировки всех слотов (продление своего слота не ограничиваем):
+        # 1) у одной сессии только один удерживаемый слот — новый снимает прежний;
+        db.query(TPMPKSlotLock).filter(
+            TPMPKSlotLock.locked_by_session == data.session_id,
+        ).delete(synchronize_session=False)
+        # 2) с одного IP — не больше MAX_SLOT_LOCKS_PER_IP слотов одновременно.
+        held_by_ip = (
+            db.query(func.count(TPMPKSlotLock.id))
+            .filter(TPMPKSlotLock.locked_by_ip == ip, TPMPKSlotLock.expires_at > now)
+            .scalar()
+        )
+        if held_by_ip >= MAX_SLOT_LOCKS_PER_IP:
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="С вашего адреса удерживается слишком много слотов. Завершите запись или подождите 10 минут.",
+            )
 
     try:
         if lock:
@@ -594,6 +619,7 @@ def create_slot_lock(data: SlotLockRequest, db: Session = Depends(get_db)):
                 working_day_id=day.id,
                 start_time=data.start_time,
                 locked_by_session=data.session_id,
+                locked_by_ip=ip,
                 expires_at=expires_at,
             )
             db.add(lock)

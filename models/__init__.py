@@ -1,9 +1,10 @@
 from sqlalchemy import Boolean, CheckConstraint, Column, DateTime, Float, ForeignKey, Index, Integer, JSON, String, Text, UniqueConstraint, text
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.orm import relationship
+from sqlalchemy.orm import relationship, validates
 from sqlalchemy.sql import func
 
 from database import Base
+from utils.html_sanitizer import sanitize_article_blocks, sanitize_article_body
 from models.tpmpk import (
     TPMPKAppointment,
     TPMPKAuditLog,
@@ -363,6 +364,15 @@ class Article(Base):
     published_at = Column(DateTime(timezone=True), nullable=True)
 
     author = relationship("User", foreign_keys=[author_id])
+
+    # Любое сохранение статьи (из любого роутера) проходит через очистку HTML — защита от XSS.
+    @validates("body")
+    def _sanitize_body(self, _key, value):
+        return sanitize_article_body(value)
+
+    @validates("blocks")
+    def _sanitize_blocks(self, _key, value):
+        return sanitize_article_blocks(value)
 
     @property
     def author_name(self):

@@ -12,7 +12,7 @@ from audit import record_audit
 from auth import get_optional_current_user
 from database import get_db
 from models import Practice, PracticeConclusion, User
-from permissions import require_permission
+from permissions import require_permission, user_role_name
 from schemas import (
     PracticeAdminCreate,
     PracticeAdminUpdate,
@@ -32,6 +32,23 @@ router = APIRouter(tags=["practices"])
 PRACTICE_LEVELS = {"Начальный", "Продвинутый", "Высший"}
 PRACTICE_UNASSIGNED_LEVEL = "Не присвоен"
 PRACTICE_STATUSES = {"pending", "draft", "published", "archive"}
+
+
+def _require_practice_moderator(min_level: str):
+    """Модерация каталога практик: право на статьи, но не у редактора Дома учителя.
+
+    Редактор Дома учителя работает только с новостями своего раздела; основная админка,
+    включая каталог практик, ему закрыта и во фронтенде (canAccessAdmin). Без этой проверки
+    он через API видел неопубликованные заявки с контактами кураторов и мог их публиковать.
+    """
+    base_dependency = require_permission("articles", min_level)
+
+    def dependency(current_user: User = Depends(base_dependency)) -> User:
+        if user_role_name(current_user) == "domu_editor":
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")
+        return current_user
+
+    return dependency
 
 
 @router.get("/api/practices/statistics/", response_model=PracticeStatisticsResponse)
@@ -343,7 +360,7 @@ def list_admin_practices(
     level: str | None = Query(None, max_length=40),
     limit: int = Query(100, ge=1, le=200),
     offset: int = Query(0, ge=0),
-    _: User = Depends(require_permission("articles", "view")),
+    _: User = Depends(_require_practice_moderator("view")),
     db: Session = Depends(get_db),
 ):
     if practice_status and practice_status != "all" and practice_status not in PRACTICE_STATUSES:
@@ -365,7 +382,7 @@ def list_admin_practices(
 @router.post("/api/admin/practices/", response_model=PracticeResponse, status_code=status.HTTP_201_CREATED)
 def create_practice(
     data: PracticeAdminCreate,
-    current_user: User = Depends(require_permission("articles", "edit")),
+    current_user: User = Depends(_require_practice_moderator("edit")),
     db: Session = Depends(get_db),
 ):
     payload = data.model_dump()
@@ -397,7 +414,7 @@ def create_practice(
 def update_practice(
     practice_id: int,
     data: PracticeAdminUpdate,
-    current_user: User = Depends(require_permission("articles", "edit")),
+    current_user: User = Depends(_require_practice_moderator("edit")),
     db: Session = Depends(get_db),
 ):
     practice = db.query(Practice).filter(Practice.id == practice_id).first()
@@ -439,7 +456,7 @@ def update_practice(
 @router.delete("/api/admin/practices/{practice_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_practice(
     practice_id: int,
-    current_user: User = Depends(require_permission("articles", "edit")),
+    current_user: User = Depends(_require_practice_moderator("edit")),
     db: Session = Depends(get_db),
 ):
     practice = db.query(Practice).filter(Practice.id == practice_id).first()
